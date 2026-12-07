@@ -1,6 +1,8 @@
 import datetime
+import json
 import os
 import re
+import urllib.request
 
 import gspread
 from flask import Flask, abort, request
@@ -14,6 +16,10 @@ LINE_CHANNEL_ACCESS_TOKEN = 'gQCIduqRTEeTTuGsb2Lzu1HDCYjXy/rFYTs2AJ4PqYzpTr/z0Ce
 LINE_CHANNEL_SECRET = '6193d996f3609b069c00a6f5a0741b7b'
 GOOGLE_SHEET_NAME = 'ระบบนับจำนวนเคส'
 MEMBER_LOG_SHEET_NAME = 'MemberLog'
+BOT_LABEL = 'Vplus'
+TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '9285650562:AAF9-SbljZscKOMfM3BE3WE1TtqjsKTOUZg').strip()
+TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID', '9043483646').strip()
+TELEGRAM_NOTIFY_ON_LEAVE = True
 CREDENTIALS_FILE = 'credentials.json'
 
 SUMMARY_COMMANDS = ["สรุปยอด", "เช็คยอด", "ยอดวันนี้"]
@@ -289,6 +295,28 @@ def get_th_time_str():
     return datetime.datetime.now(th_tz).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def send_telegram_alert(message):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+        payload = json.dumps({
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": message,
+            "disable_web_page_preview": True
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            resp.read()
+    except Exception as e:
+        print(f"Error sending Telegram alert: {e}")
+
+
 def get_member_log_sheet():
     sh = get_or_create_worksheet(MEMBER_LOG_SHEET_NAME, headers=MEMBER_LOG_HEADERS)
     first_row = sh.row_values(1)
@@ -359,6 +387,19 @@ def log_joined_members(group_id, members):
             all_rows.append(new_row)
             print(f"Logged joined member: {display_name} ({user_id}) in {group_name} [{status}]")
 
+            alert_icon = "🚨" if "กลับเข้ามาซ้ำ" in status else "🔔"
+            tg_msg = (
+                f"{alert_icon} [{BOT_LABEL}] มีคนเข้ากลุ่มใหม่!\n"
+                f"🏠 กลุ่ม: {group_name}\n"
+                f"👤 ชื่อ LINE: {display_name}\n"
+                f"🆔 User ID: {user_id}\n"
+                f"📌 สถานะ: {status}\n"
+                f"🕒 เวลา: {joined_time}"
+            )
+            if picture_url:
+                tg_msg += f"\n🖼️ รูปโปรไฟล์: {picture_url}"
+            send_telegram_alert(tg_msg)
+
     except Exception as e:
         print(f"Error logging joined members: {e}")
 
@@ -398,6 +439,16 @@ def log_left_members(group_id, members):
                 sh.update_cell(target_row_index, 7, new_status)
                 sh.update_cell(target_row_index, 8, left_time)
                 print(f"Updated left member: {user_id} in {group_name} at row {target_row_index}")
+                left_display_name = safe_cell(all_rows[target_row_index - 1], 3) or "ไม่ทราบชื่อ"
+                if TELEGRAM_NOTIFY_ON_LEAVE:
+                    send_telegram_alert(
+                        f"🚪 [{BOT_LABEL}] มีคนออกจากกลุ่ม / โดนลบ\n"
+                        f"🏠 กลุ่ม: {group_name}\n"
+                        f"👤 ชื่อ LINE: {left_display_name}\n"
+                        f"🆔 User ID: {user_id}\n"
+                        f"📌 สถานะ: {new_status}\n"
+                        f"🕒 เวลา: {left_time}"
+                    )
             else:
                 # กรณีเป็นคนที่อยู่ในกลุ่มก่อนเริ่มระบบบันทึก -> เก็บ User ID ไว้เพื่อจับถ้าแอบกลับเข้ามาอีก
                 new_row = [
@@ -413,6 +464,15 @@ def log_left_members(group_id, members):
                 sh.append_row(new_row)
                 all_rows.append(new_row)
                 print(f"Logged left member (no prior join record): {user_id} in {group_name}")
+                if TELEGRAM_NOTIFY_ON_LEAVE:
+                    send_telegram_alert(
+                        f"🚪 [{BOT_LABEL}] มีคนออกจากกลุ่ม / โดนลบ\n"
+                        f"🏠 กลุ่ม: {group_name}\n"
+                        f"👤 ชื่อ LINE: ไม่ทราบชื่อ (เข้าก่อนเริ่มบันทึก)\n"
+                        f"🆔 User ID: {user_id}\n"
+                        f"📌 สถานะ: ออกจากกลุ่ม / โดนลบแล้ว\n"
+                        f"🕒 เวลา: {left_time}"
+                    )
 
     except Exception as e:
         print(f"Error logging left members: {e}")
