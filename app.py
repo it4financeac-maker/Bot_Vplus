@@ -387,9 +387,12 @@ def log_joined_members(group_id, members):
             all_rows.append(new_row)
             print(f"Logged joined member: {display_name} ({user_id}) in {group_name} [{status}]")
 
-            alert_icon = "🚨" if "กลับเข้ามาซ้ำ" in status else "🔔"
+            if "กลับเข้ามาซ้ำ" in status:
+                alert_header = f"🚨⚠️ [กลับเข้ามาซ้ำ!] [{BOT_LABEL}]"
+            else:
+                alert_header = f"🟢➡️ [เข้ากลุ่ม] [{BOT_LABEL}]"
             tg_msg = (
-                f"{alert_icon} [{BOT_LABEL}] มีคนเข้ากลุ่มใหม่!\n"
+                f"{alert_header}\n"
                 f"🏠 กลุ่ม: {group_name}\n"
                 f"👤 ชื่อ LINE: {display_name}\n"
                 f"🆔 User ID: {user_id}\n"
@@ -442,7 +445,7 @@ def log_left_members(group_id, members):
                 left_display_name = safe_cell(all_rows[target_row_index - 1], 3) or "ไม่ทราบชื่อ"
                 if TELEGRAM_NOTIFY_ON_LEAVE:
                     send_telegram_alert(
-                        f"🚪 [{BOT_LABEL}] มีคนออกจากกลุ่ม / โดนลบ\n"
+                        f"🔴⬅️ [ออกจากกลุ่ม] [{BOT_LABEL}]\n"
                         f"🏠 กลุ่ม: {group_name}\n"
                         f"👤 ชื่อ LINE: {left_display_name}\n"
                         f"🆔 User ID: {user_id}\n"
@@ -466,7 +469,7 @@ def log_left_members(group_id, members):
                 print(f"Logged left member (no prior join record): {user_id} in {group_name}")
                 if TELEGRAM_NOTIFY_ON_LEAVE:
                     send_telegram_alert(
-                        f"🚪 [{BOT_LABEL}] มีคนออกจากกลุ่ม / โดนลบ\n"
+                        f"🔴⬅️ [ออกจากกลุ่ม] [{BOT_LABEL}]\n"
                         f"🏠 กลุ่ม: {group_name}\n"
                         f"👤 ชื่อ LINE: ไม่ทราบชื่อ (เข้าก่อนเริ่มบันทึก)\n"
                         f"🆔 User ID: {user_id}\n"
