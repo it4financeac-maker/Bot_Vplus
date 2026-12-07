@@ -18,7 +18,7 @@ GOOGLE_SHEET_NAME = 'ระบบนับจำนวนเคส'
 MEMBER_LOG_SHEET_NAME = 'MemberLog'
 BOT_LABEL = 'Vplus'
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '9285650562:AAF9-SbljZscKOMfM3BE3WE1TtqjsKTOUZg').strip()
-TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID', '9043483646').strip()
+TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID', '-5022753334').strip()
 TELEGRAM_NOTIFY_ON_LEAVE = True
 CREDENTIALS_FILE = 'credentials.json'
 
