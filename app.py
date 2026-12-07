@@ -6,13 +6,14 @@ import gspread
 from flask import Flask, abort, request
 from linebot import LineBotApi, WebhookHandler
 from linebot.exceptions import InvalidSignatureError, LineBotApiError
-from linebot.models import FileMessage, JoinEvent, MessageEvent, TextMessage, TextSendMessage
+from linebot.models import FileMessage, JoinEvent, MemberJoinedEvent, MemberLeftEvent, MessageEvent, TextMessage, TextSendMessage
 from oauth2client.service_account import ServiceAccountCredentials
 
 
 LINE_CHANNEL_ACCESS_TOKEN = 'gQCIduqRTEeTTuGsb2Lzu1HDCYjXy/rFYTs2AJ4PqYzpTr/z0CeKH7fei7ANqatfLiDRBjcHZ6ddHp63EUx9IAz8ihbnj9RGPkO9bPI/ht54Xz8V9T4ljNnevzOilFM7WlcSg983CYXimz6Wu7WraAdB04t89/1O/w1cDnyilFU='
 LINE_CHANNEL_SECRET = '6193d996f3609b069c00a6f5a0741b7b'
 GOOGLE_SHEET_NAME = 'ระบบนับจำนวนเคส'
+MEMBER_LOG_SHEET_NAME = 'MemberLog'
 CREDENTIALS_FILE = 'credentials.json'
 
 SUMMARY_COMMANDS = ["สรุปยอด", "เช็คยอด", "ยอดวันนี้"]
@@ -51,6 +52,23 @@ def get_worksheet(sheet_name):
     client = gspread.authorize(creds)
     sheet = client.open(GOOGLE_SHEET_NAME)
     return sheet.worksheet(sheet_name)
+
+
+def get_or_create_worksheet(sheet_name, headers=None):
+    scope = [
+        'https://spreadsheets.google.com/feeds',
+        'https://www.googleapis.com/auth/drive'
+    ]
+    creds = ServiceAccountCredentials.from_json_keyfile_name(CREDENTIALS_FILE, scope)
+    client = gspread.authorize(creds)
+    sheet = client.open(GOOGLE_SHEET_NAME)
+    try:
+        ws = sheet.worksheet(sheet_name)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = sheet.add_worksheet(title=sheet_name, rows=1000, cols=10)
+        if headers:
+            ws.append_row(headers)
+    return ws
 
 
 def safe_cell(row, index):
@@ -249,6 +267,181 @@ def handle_join(event):
     group_name = sync_group_name(group_id)
     reply_msg = f"✅ บันทึกชื่อร้านเรียบร้อย:\n{group_name}\n\nเริ่มงานได้เลยครับ!"
     line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply_msg))
+
+
+# ==========================================
+# บันทึกรายชื่อสมาชิกใหม่ที่เข้ากลุ่ม / ออกจากกลุ่ม แบบเงียบๆ (ถูกกฎ LINE Messaging API)
+# ==========================================
+MEMBER_LOG_HEADERS = [
+    "วัน-เวลาที่เข้า (เวลาไทย)",
+    "ชื่อกลุ่ม",
+    "Group ID",
+    "ชื่อ LINE",
+    "User ID",
+    "รูปโปรไฟล์",
+    "สถานะ",
+    "วัน-เวลาที่ออก/โดนลบ (เวลาไทย)"
+]
+
+
+def get_th_time_str():
+    th_tz = datetime.timezone(datetime.timedelta(hours=7))
+    return datetime.datetime.now(th_tz).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_member_log_sheet():
+    sh = get_or_create_worksheet(MEMBER_LOG_SHEET_NAME, headers=MEMBER_LOG_HEADERS)
+    first_row = sh.row_values(1)
+    if not first_row:
+        sh.append_row(MEMBER_LOG_HEADERS)
+    elif len(first_row) < len(MEMBER_LOG_HEADERS):
+        for col_idx in range(len(first_row), len(MEMBER_LOG_HEADERS)):
+            sh.update_cell(1, col_idx + 1, MEMBER_LOG_HEADERS[col_idx])
+    return sh
+
+
+def log_joined_members(group_id, members):
+    joined_time = get_th_time_str()
+    group_name = sync_group_name(group_id)
+
+    try:
+        sh = get_member_log_sheet()
+        all_rows = sh.get_all_values()
+
+        for member in members:
+            user_id = getattr(member, 'user_id', '')
+            if not user_id:
+                continue
+
+            # เช็กประวัติย้อนหลังในชีตจาก User ID
+            same_group_count = 0
+            other_group_count = 0
+            for row in all_rows[1:]:
+                row_group_id = safe_cell(row, 2)
+                row_user_id = safe_cell(row, 4)
+                if row_user_id == user_id:
+                    if row_group_id == group_id:
+                        same_group_count += 1
+                    else:
+                        other_group_count += 1
+
+            if same_group_count > 0:
+                status = f"⚠️ กลับเข้ามาซ้ำ (ครั้งที่ {same_group_count + 1})"
+            elif other_group_count > 0:
+                status = f"เข้ากลุ่มใหม่ (เคยมีประวัติกลุ่มอื่น {other_group_count} ครั้ง)"
+            else:
+                status = "เข้ากลุ่มใหม่"
+
+            try:
+                profile = line_bot_api.get_group_member_profile(group_id, user_id)
+                display_name = profile.display_name or "ไม่ระบุชื่อ"
+                picture_url = getattr(profile, 'picture_url', '') or ''
+            except LineBotApiError as e:
+                print(f"Cannot fetch profile for {user_id} in {group_id}: {e}")
+                display_name = "ไม่ทราบชื่อ (ดึงข้อมูลไม่ได้)"
+                picture_url = ""
+            except Exception as e:
+                print(f"Unexpected error fetching profile for {user_id}: {e}")
+                display_name = "ไม่ทราบชื่อ (ดึงข้อมูลไม่ได้)"
+                picture_url = ""
+
+            new_row = [
+                joined_time,
+                group_name,
+                group_id,
+                display_name,
+                user_id,
+                picture_url,
+                status,
+                ""
+            ]
+            sh.append_row(new_row)
+            all_rows.append(new_row)
+            print(f"Logged joined member: {display_name} ({user_id}) in {group_name} [{status}]")
+
+    except Exception as e:
+        print(f"Error logging joined members: {e}")
+
+
+def log_left_members(group_id, members):
+    left_time = get_th_time_str()
+    group_name = sync_group_name(group_id)
+
+    try:
+        sh = get_member_log_sheet()
+        all_rows = sh.get_all_values()
+
+        for member in members:
+            user_id = getattr(member, 'user_id', '')
+            if not user_id:
+                continue
+
+            # หาแถวล่าสุดของ user_id นี้ในกลุ่มนี้ (ไล่จากล่างขึ้นบน)
+            target_row_index = None
+            previous_status = ""
+            for idx in range(len(all_rows) - 1, 0, -1):
+                row = all_rows[idx]
+                row_group_id = safe_cell(row, 2)
+                row_user_id = safe_cell(row, 4)
+                row_left_time = safe_cell(row, 7)
+                if row_group_id == group_id and row_user_id == user_id and not row_left_time:
+                    target_row_index = idx + 1
+                    previous_status = safe_cell(row, 6)
+                    break
+
+            if target_row_index:
+                if "กลับเข้ามาซ้ำ" in previous_status:
+                    new_status = f"ออกจากกลุ่ม / โดนลบแล้ว (เดิม: {previous_status})"
+                else:
+                    new_status = "ออกจากกลุ่ม / โดนลบแล้ว"
+
+                sh.update_cell(target_row_index, 7, new_status)
+                sh.update_cell(target_row_index, 8, left_time)
+                print(f"Updated left member: {user_id} in {group_name} at row {target_row_index}")
+            else:
+                # กรณีเป็นคนที่อยู่ในกลุ่มก่อนเริ่มระบบบันทึก -> เก็บ User ID ไว้เพื่อจับถ้าแอบกลับเข้ามาอีก
+                new_row = [
+                    "-",
+                    group_name,
+                    group_id,
+                    "ไม่ทราบชื่อ (เข้าก่อนเริ่มบันทึก)",
+                    user_id,
+                    "",
+                    "ออกจากกลุ่ม / โดนลบแล้ว",
+                    left_time
+                ]
+                sh.append_row(new_row)
+                all_rows.append(new_row)
+                print(f"Logged left member (no prior join record): {user_id} in {group_name}")
+
+    except Exception as e:
+        print(f"Error logging left members: {e}")
+
+
+@handler.add(MemberJoinedEvent)
+def handle_member_joined(event):
+    if event.source.type != 'group':
+        return
+
+    group_id = event.source.group_id
+    members = event.joined.members if event.joined and event.joined.members else []
+    if not members:
+        return
+
+    log_joined_members(group_id, members)
+
+
+@handler.add(MemberLeftEvent)
+def handle_member_left(event):
+    if event.source.type != 'group':
+        return
+
+    group_id = event.source.group_id
+    members = event.left.members if event.left and event.left.members else []
+    if not members:
+        return
+
+    log_left_members(group_id, members)
 
 
 @handler.add(MessageEvent, message=FileMessage)
