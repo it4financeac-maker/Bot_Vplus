@@ -2,6 +2,7 @@ import datetime
 import json
 import os
 import re
+import threading
 import urllib.request
 
 import gspread
@@ -16,6 +17,7 @@ LINE_CHANNEL_ACCESS_TOKEN = 'gQCIduqRTEeTTuGsb2Lzu1HDCYjXy/rFYTs2AJ4PqYzpTr/z0Ce
 LINE_CHANNEL_SECRET = '6193d996f3609b069c00a6f5a0741b7b'
 GOOGLE_SHEET_NAME = 'ระบบนับจำนวนเคส'
 MEMBER_LOG_SHEET_NAME = 'MemberLog'
+USER_CACHE_SHEET_NAME = 'UserCache'
 BOT_LABEL = 'Vplus'
 TELEGRAM_BOT_TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '9285650562:AAF9-SbljZscKOMfM3BE3WE1TtqjsKTOUZg').strip()
 TELEGRAM_CHAT_ID = os.environ.get('TELEGRAM_CHAT_ID', '-5022753334').strip()
@@ -289,6 +291,169 @@ MEMBER_LOG_HEADERS = [
     "วัน-เวลาที่ออก/โดนลบ (เวลาไทย)"
 ]
 
+USER_CACHE_HEADERS = [
+    "User ID",
+    "ชื่อ LINE",
+    "รูปโปรไฟล์",
+    "อัปเดตล่าสุด (เวลาไทย)"
+]
+
+_user_cache = {}
+_user_cache_loaded = False
+_user_cache_pending = set()
+_user_cache_lock = threading.Lock()
+
+
+def get_user_cache_sheet():
+    sh = get_or_create_worksheet(USER_CACHE_SHEET_NAME, headers=USER_CACHE_HEADERS)
+    first_row = sh.row_values(1)
+    if not first_row:
+        sh.append_row(USER_CACHE_HEADERS)
+    return sh
+
+
+def _ensure_user_cache_loaded():
+    global _user_cache_loaded
+    if _user_cache_loaded:
+        return
+    with _user_cache_lock:
+        if _user_cache_loaded:
+            return
+        try:
+            sh = get_user_cache_sheet()
+            rows = sh.get_all_values()
+            for row in rows[1:]:
+                uid = safe_cell(row, 0)
+                name = safe_cell(row, 1)
+                pic = safe_cell(row, 2)
+                if uid and name:
+                    _user_cache[uid] = {"name": name, "picture_url": pic}
+            _user_cache_loaded = True
+            print(f"Loaded {len(_user_cache)} users into UserCache")
+        except Exception as e:
+            print(f"Error loading UserCache: {e}")
+
+
+def lookup_cached_user(user_id, member_log_rows=None):
+    """ค้นหาชื่อและรูปโปรไฟล์จาก UserCache และประวัติกลุ่มอื่นใน MemberLog"""
+    if not user_id:
+        return "", ""
+    _ensure_user_cache_loaded()
+    info = _user_cache.get(user_id)
+    if info and info.get("name"):
+        return info["name"], info.get("picture_url", "")
+
+    if member_log_rows:
+        for idx in range(len(member_log_rows) - 1, 0, -1):
+            row = member_log_rows[idx]
+            row_uid = safe_cell(row, 4)
+            row_name = safe_cell(row, 3)
+            row_pic = safe_cell(row, 5)
+            if row_uid == user_id and row_name and not row_name.startswith("ไม่ทราบชื่อ"):
+                return row_name, row_pic
+
+    return "", ""
+
+
+def save_user_to_cache_async(user_id, display_name, picture_url=""):
+    """บันทึกชื่อผู้ใช้ลงสมุดรายชื่อกลางแบบเบื้องหลัง (ถ้ายังไม่เคยบันทึก)"""
+    if not user_id or not display_name or display_name.startswith("ไม่ทราบชื่อ"):
+        return
+    if _user_cache_loaded and user_id in _user_cache:
+        return
+
+    def _worker():
+        try:
+            _ensure_user_cache_loaded()
+            with _user_cache_lock:
+                if user_id in _user_cache:
+                    return
+                _user_cache[user_id] = {"name": display_name, "picture_url": picture_url or ""}
+            sh = get_user_cache_sheet()
+            sh.append_row([user_id, display_name, picture_url or "", get_th_time_str()])
+            print(f"Cached user profile: {display_name} ({user_id})")
+        except Exception as e:
+            print(f"Error saving user to UserCache: {e}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def remember_group_users_async(group_id, user_ids):
+    """แอบจำชื่อผู้ใช้จากกิจกรรมในกลุ่มแบบเบื้องหลัง ไม่กระทบงานหลัก"""
+    if not group_id or not user_ids:
+        return
+    unique_ids = []
+    for uid in user_ids:
+        if uid and uid not in unique_ids:
+            unique_ids.append(uid)
+    if not unique_ids:
+        return
+
+    # ถ้าโหลด Cache แล้ว และรู้จักทุกคนในรายการแล้ว -> ข้ามทันที (0 ms)
+    if _user_cache_loaded and all(uid in _user_cache or uid in _user_cache_pending for uid in unique_ids):
+        return
+
+    with _user_cache_lock:
+        to_process = [
+            uid for uid in unique_ids
+            if (not _user_cache_loaded or uid not in _user_cache) and uid not in _user_cache_pending
+        ]
+        if not to_process:
+            return
+        for uid in to_process:
+            _user_cache_pending.add(uid)
+
+    def _worker():
+        try:
+            _ensure_user_cache_loaded()
+            rows_to_append = []
+            now_str = get_th_time_str()
+
+            for uid in to_process:
+                if uid in _user_cache:
+                    continue
+                try:
+                    profile = line_bot_api.get_group_member_profile(group_id, uid)
+                    display_name = (profile.display_name or "").strip()
+                    picture_url = getattr(profile, 'picture_url', '') or ''
+                    if display_name:
+                        with _user_cache_lock:
+                            if uid not in _user_cache:
+                                _user_cache[uid] = {"name": display_name, "picture_url": picture_url}
+                                rows_to_append.append([uid, display_name, picture_url, now_str])
+                except Exception:
+                    pass
+
+            if rows_to_append:
+                sh = get_user_cache_sheet()
+                for row in rows_to_append:
+                    sh.append_row(row)
+                print(f"Auto-cached {len(rows_to_append)} user(s) from group {group_id}")
+        except Exception as e:
+            print(f"Error auto-caching group users: {e}")
+        finally:
+            with _user_cache_lock:
+                for uid in to_process:
+                    _user_cache_pending.discard(uid)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def extract_mentioned_user_ids(message):
+    """ดึง User ID ของคนที่ถูกแท็ก (@ชื่อ) ในข้อความ"""
+    user_ids = []
+    try:
+        mention = getattr(message, 'mention', None)
+        mentionees = getattr(mention, 'mentionees', None) if mention else None
+        if mentionees:
+            for m in mentionees:
+                uid = getattr(m, 'user_id', '')
+                if uid:
+                    user_ids.append(uid)
+    except Exception:
+        pass
+    return user_ids
+
 
 def get_th_time_str():
     th_tz = datetime.timezone(datetime.timedelta(hours=7))
@@ -385,6 +550,7 @@ def log_joined_members(group_id, members):
             ]
             sh.append_row(new_row)
             all_rows.append(new_row)
+            save_user_to_cache_async(user_id, display_name, picture_url)
             print(f"Logged joined member: {display_name} ({user_id}) in {group_name} [{status}]")
 
             if "กลับเข้ามาซ้ำ" in status:
@@ -442,7 +608,16 @@ def log_left_members(group_id, members):
                 sh.update_cell(target_row_index, 7, new_status)
                 sh.update_cell(target_row_index, 8, left_time)
                 print(f"Updated left member: {user_id} in {group_name} at row {target_row_index}")
-                left_display_name = safe_cell(all_rows[target_row_index - 1], 3) or "ไม่ทราบชื่อ"
+                left_display_name = safe_cell(all_rows[target_row_index - 1], 3)
+                if not left_display_name or left_display_name.startswith("ไม่ทราบชื่อ"):
+                    cached_name, cached_pic = lookup_cached_user(user_id, all_rows)
+                    if cached_name:
+                        left_display_name = cached_name
+                        sh.update_cell(target_row_index, 4, cached_name)
+                        if cached_pic:
+                            sh.update_cell(target_row_index, 6, cached_pic)
+                    else:
+                        left_display_name = "ไม่ทราบชื่อ"
                 if TELEGRAM_NOTIFY_ON_LEAVE:
                     send_telegram_alert(
                         f"🔴⬅️ [ออกจากกลุ่ม] [{BOT_LABEL}]\n"
@@ -453,25 +628,27 @@ def log_left_members(group_id, members):
                         f"🕒 เวลา: {left_time}"
                     )
             else:
-                # กรณีเป็นคนที่อยู่ในกลุ่มก่อนเริ่มระบบบันทึก -> เก็บ User ID ไว้เพื่อจับถ้าแอบกลับเข้ามาอีก
+                # กรณีเป็นคนที่อยู่ในกลุ่มก่อนเริ่มระบบบันทึก -> ค้นชื่อจากสมุดรายชื่อกลาง/กลุ่มอื่นก่อน
+                cached_name, cached_pic = lookup_cached_user(user_id, all_rows)
+                left_display_name = cached_name if cached_name else "ไม่ทราบชื่อ (เข้าก่อนเริ่มบันทึก)"
                 new_row = [
                     "-",
                     group_name,
                     group_id,
-                    "ไม่ทราบชื่อ (เข้าก่อนเริ่มบันทึก)",
+                    left_display_name,
                     user_id,
-                    "",
+                    cached_pic,
                     "ออกจากกลุ่ม / โดนลบแล้ว",
                     left_time
                 ]
                 sh.append_row(new_row)
                 all_rows.append(new_row)
-                print(f"Logged left member (no prior join record): {user_id} in {group_name}")
+                print(f"Logged left member (no prior join record): {left_display_name} ({user_id}) in {group_name}")
                 if TELEGRAM_NOTIFY_ON_LEAVE:
                     send_telegram_alert(
                         f"🔴⬅️ [ออกจากกลุ่ม] [{BOT_LABEL}]\n"
                         f"🏠 กลุ่ม: {group_name}\n"
-                        f"👤 ชื่อ LINE: ไม่ทราบชื่อ (เข้าก่อนเริ่มบันทึก)\n"
+                        f"👤 ชื่อ LINE: {left_display_name}\n"
                         f"🆔 User ID: {user_id}\n"
                         f"📌 สถานะ: ออกจากกลุ่ม / โดนลบแล้ว\n"
                         f"🕒 เวลา: {left_time}"
@@ -512,6 +689,11 @@ def handle_file(event):
     if event.source.type != 'group':
         return
 
+    group_id = event.source.group_id
+    sender_id = getattr(event.source, 'user_id', '')
+    if sender_id:
+        remember_group_users_async(group_id, [sender_id])
+
     file_name = event.message.file_name
     if not file_name.lower().endswith('.pdf'):
         return
@@ -539,6 +721,15 @@ def handle_message(event):
         return
 
     group_id = event.source.group_id
+
+    # แอบจำชื่อคนพิมพ์ + คนที่ถูกแท็ก (@) เก็บไว้ในสมุดรายชื่อกลางแบบเบื้องหลัง
+    uids_to_remember = []
+    sender_id = getattr(event.source, 'user_id', '')
+    if sender_id:
+        uids_to_remember.append(sender_id)
+    uids_to_remember.extend(extract_mentioned_user_ids(event.message))
+    if uids_to_remember:
+        remember_group_users_async(group_id, uids_to_remember)
     today_str = datetime.date.today().strftime("%Y-%m-%d")
     current_shop_name = sync_group_name(group_id)
 
@@ -745,6 +936,20 @@ def admin_sync_groups():
         output.append(f"\nNext URL: {next_url}")
 
     return "\n".join(output), 200, {'Content-Type': 'text/plain; charset=utf-8'}
+
+
+@handler.default()
+def handle_other_events(event):
+    """แอบจำชื่อผู้ใช้ที่ส่งรูป/สติกเกอร์/วิดีโอ หรือกิจกรรมอื่นในกลุ่ม"""
+    try:
+        source = getattr(event, 'source', None)
+        if getattr(source, 'type', '') == 'group':
+            group_id = getattr(source, 'group_id', '')
+            user_id = getattr(source, 'user_id', '')
+            if group_id and user_id:
+                remember_group_users_async(group_id, [user_id])
+    except Exception as e:
+        print(f"Error in default event user cache: {e}")
 
 
 if __name__ == "__main__":
